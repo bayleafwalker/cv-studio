@@ -82,9 +82,23 @@ class RendererTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(server.load_cv("my-cv")["person"]["name"], "Your Name")
                 self.assertEqual(data["mtime"], {p["id"]: p["mtime"] for p in server.list_profiles()}["my-cv"])
+                self.assertEqual(put(sample, stamp)[0], 200)  # repeating a save whose reply was lost is no conflict
             finally:
                 httpd.shutdown(); httpd.server_close()
                 server.CONTENT.reset(token); server.CONTENT_DIR = old_dir
+
+    def test_editing_the_example_never_replaces_an_existing_cv(self):
+        sample = load_cv("sample")
+        with tempfile.TemporaryDirectory() as directory:
+            token = server.CONTENT.set(Path(directory))
+            try:
+                self.assertEqual(server.save_cv(sample, "sample"), "my-cv")
+                server.save_cv(dict(sample, person=dict(sample["person"], name="Real Person")), "my-cv")
+                self.assertEqual(server.save_cv(sample, "sample"), "My CV 2")
+                self.assertEqual(server.save_cv(sample, "sample"), "My CV 3")
+                self.assertEqual(server.load_cv("my-cv")["person"]["name"], "Real Person")
+            finally:
+                server.CONTENT.reset(token)
 
     def test_dropped_in_files_are_found_and_problems_explained(self):
         sample = load_cv("sample")

@@ -8,6 +8,6 @@
 <input id="backup-file" type="file" accept=".json,application/json" hidden>
 <button class="secondary" onclick="copyForChat()">Copy example for ChatGPT</button>
 <button class="secondary" onclick="downloadFile('html')">Download HTML</button>
-</div><div id="status" class="status"></div><div id="problem" class="problem"></div><div id="notice" class="notice"></div></div>
+</div><div id="status" class="status"></div><div id="problem" class="problem"></div><div id="conflict" class="notice">This CV was changed somewhere else (probably the GPT) while you were editing. Nothing has been saved over.<button onclick="keepMine()">Keep mine</button><button onclick="useNewVersion()">Use the new version</button></div><div id="notice" class="notice"></div></div>
 <div id="form"></div>
 </main><aside class="preview"><div class="sheet"><iframe id="preview" title="CV preview"></iframe><div class="guides"></div></div><div id="pagecount" class="pagecount"></div></aside></div><button class="viewtoggle" onclick="toggleView(this)">👁 Show the CV</button><script id="initial" type="application/json">__INITIAL__</script><script src="/static/app.js"></script></body></html>
