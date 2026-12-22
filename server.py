@@ -9,6 +9,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -120,6 +121,10 @@ def file_problem(path: Path) -> str | None:
     return " ".join(errors) if errors else None
 
 
+# Checking a stamp, writing and reading the new stamp have to be one step, or a write in between goes unnoticed.
+WRITES = threading.RLock()
+
+
 def mtime_of(path: Path) -> str:
     """Nanosecond stamp used to notice that someone else (usually the GPT) rewrote a CV file.
     A string, because a nanosecond count is larger than a browser's JSON number can hold exactly."""
@@ -169,8 +174,9 @@ def load_cv(profile: str | None = None) -> dict:
 def save_cv(cv: dict, profile: str = "my-cv") -> str:
     """Atomically write the ignored local profile; the public sample stays untouched."""
     encoded = (json.dumps(cv, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    if profile == "sample":
-        profile = "my-cv"  # never overwrite the safe public example
+    if profile == "sample":  # never overwrite the safe public example, nor a CV that already exists
+        profile, n = "my-cv", 2
+        while profile_path(profile).exists(): profile = f"My CV {n}"; n += 1
     destination = profile_path(profile)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".cv-", delete=False) as temp:
@@ -711,7 +717,7 @@ async function pick(name, create) {{ const r = await fetch(create ? '/api/person
         except ValueError as exc: return self.plain(str(exc), HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         if route == "/api/rename":
             try:
-                renamed = rename_cv(str(cv.get("profile", "")), str(cv.get("name", "")))
+                with WRITES: renamed = rename_cv(str(cv.get("profile", "")), str(cv.get("name", "")))
                 return self.send(json.dumps({"profile": renamed}).encode(), "application/json")
             except (AttributeError, ValueError, OSError) as exc:
                 return self.plain(str(exc), HTTPStatus.BAD_REQUEST)
@@ -720,10 +726,11 @@ async function pick(name, create) {{ const r = await fetch(create ? '/api/person
                 profile = new_profile_id(cv.get("name", ""))
                 errors = validate(cv.get("cv"))
                 if errors: raise ValueError(" ".join(errors))
-                if profile in {item["id"] for item in scan_profiles()}:
-                    base, n = profile, 2
-                    while profile in {item["id"] for item in scan_profiles()}: profile = f"{base} {n}"; n += 1
-                saved = save_cv(cv["cv"], profile)
+                with WRITES:
+                    if profile in {item["id"] for item in scan_profiles()}:
+                        base, n = profile, 2
+                        while profile in {item["id"] for item in scan_profiles()}: profile = f"{base} {n}"; n += 1
+                    saved = save_cv(cv["cv"], profile)
                 return self.send(json.dumps({"profile": saved}).encode(), "application/json")
             except (KeyError, TypeError, AttributeError, ValueError) as exc:
                 return self.plain(str(exc), HTTPStatus.BAD_REQUEST)
@@ -748,26 +755,31 @@ async function pick(name, create) {{ const r = await fetch(create ? '/api/person
         if errors: return self.send(json.dumps({"errors": errors}).encode(), "application/json", HTTPStatus.BAD_REQUEST)
         try:
             profile = parse_qs(parsed.query).get("profile", ["my-cv"])[0]
-            stale = self.outdated(profile)
+            with WRITES:
+                stale = self.outdated(profile, cv)
+                if stale is None:
+                    saved = save_cv(cv, profile)
+                    stamp = mtime_of(profile_path(saved))
             if stale is not None:
                 return self.send(json.dumps(stale).encode(), "application/json", HTTPStatus.CONFLICT)
-            saved = save_cv(cv, profile)
         except ValueError as exc:
             return self.send(json.dumps({"errors": [str(exc)]}).encode(), "application/json", HTTPStatus.BAD_REQUEST)
-        self.send(json.dumps({"ok": True, "profile": saved, "mtime": mtime_of(profile_path(saved))}).encode(), "application/json")
+        self.send(json.dumps({"ok": True, "profile": saved, "mtime": stamp}).encode(), "application/json")
 
-    def outdated(self, profile: str):
+    def outdated(self, profile: str, cv: dict):
         """If-Unmodified-Since carries the stamp the writer last read. A different stamp on disk means
         someone else (the editor, or the GPT) wrote in between: refuse and hand back what is there now."""
         expected = self.headers.get("If-Unmodified-Since", "").strip()
-        if not expected.isdigit() or profile == "sample":  # the sample is never written; saving it makes "my-cv"
+        if not expected.isdigit() or profile == "sample":  # the sample is never written; saving it makes a new CV
             return None
         current = mtime_of(profile_path(profile))
         if not current or current == expected:
             return None
         try:
-            return {"errors": ["This CV was changed somewhere else while you were editing."],
-                    "cv": load_cv(profile), "mtime": current}
+            there = load_cv(profile)
+            if there == cv:
+                return None  # the same content, for example a save repeated because its reply was lost
+            return {"errors": ["This CV was changed somewhere else while you were editing."], "cv": there, "mtime": current}
         except ValueError:
             return None  # unreadable on disk: the save is the best thing that can happen to it
 
@@ -777,7 +789,8 @@ async function pick(name, create) {{ const r = await fetch(create ? '/api/person
         if not self.resolve_person(): return self.plain("Sign in first: send an OAuth bearer token, or open the site in a browser and choose a person.", HTTPStatus.UNAUTHORIZED)
         if parsed.path != "/api/cv": return self.plain("Not found", HTTPStatus.NOT_FOUND)
         try:
-            delete_cv(parse_qs(parsed.query).get("profile", [""])[0]); return self.plain("Deleted")
+            with WRITES: delete_cv(parse_qs(parsed.query).get("profile", [""])[0])
+            return self.plain("Deleted")
         except (ValueError, OSError) as exc:
             return self.plain(str(exc), HTTPStatus.BAD_REQUEST)
 

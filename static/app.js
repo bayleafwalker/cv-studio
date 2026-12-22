@@ -97,23 +97,31 @@ function undo() {
 document.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && undoStack.length) { e.preventDefault(); undo(); } });
 // Editing marks the CV dirty and schedules a save; re-rendering the form never does (that caused an endless save/redraw loop).
 let previewTimer, saveTimer, dirty = false;
-// The stamp of the file as this page last read or wrote it, and whether saving is held back until the
-// person has said what to do about a version someone else wrote.
-let openedStamp = null, waiting = false;
-function changed() { dirty = true; clearTimeout(saveTimer); if (waiting) status.textContent = 'Not saved — choose which version to keep.'; else { status.textContent = 'Saving…'; saveTimer = setTimeout(save, 700); } updatePreview(); }
+// openedStamp belongs to the content this page holds, and only ever changes together with it.
+// otherStamp is set while someone else's version waits for the person's choice; nothing is saved until then.
+// edits counts changes, so a slow reply can tell whether something was typed after its request left.
+let openedStamp = null, otherStamp = null, edits = 0, saving = null, reloading = false;
+function changed() { dirty = true; edits++; clearTimeout(saveTimer); if (otherStamp) heldBack(); else { status.textContent = 'Saving…'; saveTimer = setTimeout(save, 700); } updatePreview(); }
+function heldBack() { status.textContent = 'Not saved — choose which version to keep.'; }
 function stampOf(id) { return (profiles.find(p => p.id === id) || {}).mtime || null; }
+function setOther(stamp) { otherStamp = stamp; document.querySelector('#conflict').classList.toggle('show', !!stamp); }
+// One request that changes files at a time: a save that starts meanwhile waits, then uses the new stamp and name.
+async function exclusive(work) {
+  while (saving) await saving;
+  const run = work().catch(() => fail('The server could not be reached. Your last changes may not be saved; click Save now to try again.'));
+  saving = run;
+  try { return await run; } finally { saving = null; }
+}
 // Someone else — usually the GPT through PUT /api/cv — rewrote the CV that is open here.
-function outsideChange() {
-  if (!dirty) { loadProfile(profile, true).then(() => tell('This CV was updated somewhere else (probably the GPT) and has been reloaded.')); return; }
-  waiting = true; clearTimeout(saveTimer);
-  askWhichVersion();
+async function outsideChange(stamp) {
+  if (dirty) { clearTimeout(saveTimer); setOther(stamp); heldBack(); return; }
+  if (reloading) return;
+  reloading = true;
+  try { if (await loadProfile(profile, true)) tell('This CV was updated somewhere else (probably the GPT) and has been reloaded.'); }
+  finally { reloading = false; }
 }
-function askWhichVersion() {
-  status.textContent = 'Not saved — choose which version to keep.';
-  tell('This CV was changed somewhere else (probably the GPT) while you were editing. Nothing has been saved over.<button onclick="keepMine()">Keep mine</button><button onclick="useNewVersion()">Use the new version</button>');
-}
-async function keepMine() { waiting = false; openedStamp = null; hush(); await save(); }
-async function useNewVersion() { waiting = false; dirty = false; hush(); await loadProfile(profile, true); ok('The newer version is open.'); }
+async function keepMine() { openedStamp = otherStamp; setOther(null); await save(); }  // a third version is still asked about
+async function useNewVersion() { setOther(null); dirty = false; if (await loadProfile(profile, true)) ok('The newer version is open.'); }
 function updatePreview() {
   clearTimeout(previewTimer);
   previewTimer = setTimeout(async () => {
@@ -235,47 +243,59 @@ form.addEventListener('focusin', e => follow(e.target.dataset.path || e.target.d
 window.addEventListener('resize', fitPreview);
 
 async function reloadProfiles() { profiles = await fetch('/api/profiles').then(r => r.json()); profiles.forEach(p => known.add(p.id)); renderProfiles(); }
+// True when the CV is open. Until then the page keeps what it holds, with the stamp that belongs to it.
 async function loadProfile(id, quiet = false) {
-  if (dirty) { await save(); if (dirty) { renderProfiles(); return; } }
-  undoStack.length = 0;  // the stack holds paths into the CV that is being closed
-  waiting = false;
-  await reloadProfiles();  // the stamp is read before the content, so it can only ever look older, never newer
-  const stamp = stampOf(id);
-  const r = await fetch('/api/cv?profile=' + encodeURIComponent(id));
+  if (!await settled()) { renderProfiles(); return false; }
+  const at = edits;
+  let r, stamp, loaded;
+  try {
+    await reloadProfiles();  // the stamp is read before the content, so it can only ever look older, never newer
+    stamp = stampOf(id);
+    r = await fetch('/api/cv?profile=' + encodeURIComponent(id));
+    if (r.ok) loaded = await r.json();
+  } catch { fail('The CV could not be opened because the server could not be reached. Try again in a moment.'); renderProfiles(); return false; }
   if (!r.ok) {
     const info = profiles.find(p => p.id === id) || {};
     fail(`${info.file || id} cannot be opened.\n${await r.text()}\n\nFix the file and save it; this page notices the change by itself. If ChatGPT wrote it, paste this message back to ChatGPT and ask for a corrected file.`);
     renderProfiles();
-    return;
+    return false;
   }
-  cv = await r.json(); profile = id; openedStamp = stamp; render(); updatePreview(); hush();
+  if (edits !== at || saving) return loadProfile(id, quiet);  // something was typed meanwhile: save that first
+  undoStack.length = 0;  // the stack holds paths into the CV that is being closed
+  setOther(null); problem.classList.remove('show');
+  cv = loaded; profile = id; openedStamp = stamp; render(); updatePreview(); hush();
   if (!quiet) ok('Opened from this computer.');
+  return true;
 }
 async function save() {
   clearTimeout(saveTimer);
-  if (waiting) { askWhichVersion(); return; }  // openedStamp is already the other version's, so the server would accept this
-  const headers = {'Content-Type': 'application/json'};
+  if (saving) { await saving; return dirty ? save() : undefined; }
+  if (otherStamp) { heldBack(); return; }
+  await exclusive(writeCV);
+}
+async function writeCV() {
+  const at = edits, headers = {'Content-Type': 'application/json'};
   if (openedStamp) headers['If-Unmodified-Since'] = String(openedStamp);  // never overwrite a version this page has not seen
   const r = await fetch('/api/cv?profile=' + encodeURIComponent(profile), {method: 'PUT', headers, body: JSON.stringify(cv)});
   const d = await r.json();
-  if (r.status === 409) { openedStamp = d.mtime; outsideChange(); return; }
+  if (r.status === 409) { outsideChange(d.mtime); return; }
   if (!r.ok) { fail('Not saved yet: ' + d.errors.join(' ')); return; }
-  dirty = false; openedStamp = d.mtime || null;
+  openedStamp = d.mtime || null;
+  if (edits === at) dirty = false;
   const switched = d.profile !== profile;
   profile = d.profile;
   await reloadProfiles();
   if (switched) render();
-  ok('Saved on this computer at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '.');
+  if (!dirty) ok('Saved on this computer at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '.');
 }
 // False when the open CV still has unsaved changes; the page is already saying why.
-async function settled() { if (dirty) await save(); return !dirty; }
+async function settled() { if (dirty || saving) await save(); return !dirty; }
 async function createProfile(name, data) {
   const r = await fetch('/api/profiles', json({name, cv: data}));
   if (!r.ok) { fail(await r.text()); return false; }
   const created = (await r.json()).profile;
   await reloadProfiles();
-  await loadProfile(created, true);
-  return true;
+  return loadProfile(created, true);
 }
 async function newProfile() {
   const current = (profiles.find(p => p.id === profile) || {}).label || 'My CV';
@@ -289,20 +309,31 @@ async function renameProfile() {
   const name = prompt('New name for this CV', info.label || '');
   if (!name || name === info.label) return;
   if (!await settled()) return;
-  const r = await fetch('/api/rename', json({profile, name}));
-  if (!r.ok) { fail(await r.text()); return; }
-  profile = (await r.json()).profile; await reloadProfiles(); render(); ok('Renamed.');
+  await exclusive(async () => {
+    const r = await fetch('/api/rename', json({profile, name}));
+    if (!r.ok) { fail(await r.text()); return; }
+    profile = (await r.json()).profile; await reloadProfiles(); render(); ok('Renamed.');
+  });
 }
 async function deleteProfile() {
   const info = profiles.find(p => p.id === profile) || {};
   if (!confirm(`Delete "${info.label}" (${info.file})? This cannot be undone.`)) return;
-  const r = await fetch('/api/cv?profile=' + encodeURIComponent(profile), {method: 'DELETE'});
-  if (!r.ok) { fail(await r.text()); return; }
-  dirty = false; await reloadProfiles();
+  const deleted = await exclusive(async () => {
+    const r = await fetch('/api/cv?profile=' + encodeURIComponent(profile), {method: 'DELETE'});
+    if (!r.ok) { fail(await r.text()); return false; }
+    clearTimeout(saveTimer); dirty = false; setOther(null);  // a save still waiting would write the file again
+    return true;
+  });
+  if (!deleted) return;
+  await reloadProfiles();
   await loadProfile(profiles.some(p => p.id === 'my-cv') ? 'my-cv' : 'sample', true);
   ok('Deleted.');
 }
-async function leave() { await fetch('/api/leave', {method: 'POST'}); location.href = '/'; }
+async function leave() {
+  if (!await settled() && !confirm('Your last changes are not saved. Leave anyway?')) return;
+  dirty = false; await fetch('/api/leave', {method: 'POST'}); location.href = '/';
+}
+window.addEventListener('beforeunload', e => { if (dirty) e.preventDefault(); });
 function downloadBackup() { downloadBlob(new Blob([JSON.stringify(cv, null, 2)], {type: 'application/json'}), ((profiles.find(p => p.id === profile) || {}).label || 'CV').replace(/[^a-z0-9]+/gi, '-') + '.json'); }
 async function openFolder() {
   const r = await fetch('/api/open-folder', {method: 'POST'});
@@ -364,6 +395,7 @@ async function downloadFile(kind) {
 let known = new Set();
 async function watchFolder() {
   try {
+    const asked = openedStamp;
     const latest = await fetch('/api/profiles').then(r => r.json());
     const fresh = latest.filter(p => !known.has(p.id) && p.id !== 'sample');
     const removed = profiles.filter(p => !latest.some(q => q.id === p.id));
@@ -371,9 +403,9 @@ async function watchFolder() {
     const fixed = latest.filter(p => !p.error && (profiles.find(q => q.id === p.id) || {}).error);
     profiles = latest; latest.forEach(p => known.add(p.id)); renderProfiles();
     const open = latest.find(p => p.id === profile);
-    if (open && !open.error && open.mtime && openedStamp && open.mtime !== openedStamp && !waiting) {
-      openedStamp = open.mtime;
-      return outsideChange();
+    // A list requested before this page's own save finished says nothing about anyone else.
+    if (open && !open.error && open.mtime && openedStamp && openedStamp === asked && open.mtime !== openedStamp && !otherStamp && !saving) {
+      return outsideChange(open.mtime);
     }
     if (fresh.length) {
       const p = fresh[0];

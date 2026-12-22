@@ -90,12 +90,13 @@ try {
   await page.waitForTimeout(1500);
   const openId = await page.evaluate(() => profile), openPath = path.join(scratch, await page.evaluate(() => profiles.find(p => p.id === profile).file));
   const nameOnDisk = () => JSON.parse(fs.readFileSync(openPath, 'utf8')).person.name;
-  const asked = async () => (await page.locator('#notice.show').innerText().catch(() => '')).includes('while you were editing');
+  const asked = () => page.getByRole('button', { name: 'Keep mine' }).isVisible();
   const outside = JSON.parse(fs.readFileSync(openPath, 'utf8')); outside.person.name = 'Written elsewhere';
   fs.writeFileSync(openPath, JSON.stringify(outside));
   await page.locator('[data-path="person.name"]').fill('Written here'); await page.waitForTimeout(1500);
   expect('conflict asks which version to keep', await asked() && nameOnDisk() === 'Written elsewhere');
-  await page.evaluate(() => hush());
+  await page.locator('[data-remove="contact.0"]').click(); await page.locator('#notice button').click(); await page.waitForTimeout(200);
+  expect('undo leaves the question open', await asked());
   await page.getByRole('button', { name: 'Save now' }).click(); await page.waitForTimeout(500);
   expect('Save now asks again instead of overwriting', await asked() && nameOnDisk() === 'Written elsewhere', nameOnDisk());
   await page.locator('[data-profile]').selectOption('From ChatGPT'); await page.waitForTimeout(800);
@@ -105,6 +106,41 @@ try {
   expect('copying waits for the choice', fs.readdirSync(path.join(scratch, 'profiles')).length === before && await asked());
   await page.getByRole('button', { name: 'Keep mine' }).click(); await page.waitForTimeout(800);
   expect('Keep mine saves this version', nameOnDisk() === 'Written here', nameOnDisk());
+
+  // Replies that are slow or fail must not lose either side's text.
+  const writeOutside = name => fs.writeFileSync(openPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(openPath, 'utf8')), person: { ...outside.person, name } }));
+  const nameField = page.locator('[data-path="person.name"]');
+  const slow = ms => async route => { const response = await route.fetch(); await new Promise(r => setTimeout(r, ms)); await route.fulfill({ response }); };
+  const put = slow(1200);
+  await page.route('**/api/cv?*', r => r.request().method() === 'PUT' ? put(r) : r.continue());
+  await nameField.fill('First'); await page.waitForTimeout(900); await nameField.fill('First and second'); await page.waitForTimeout(4500);
+  expect('a slow save does not conflict with itself', nameOnDisk() === 'First and second' && !(await asked()), nameOnDisk());
+  await page.unroute('**/api/cv?*');
+
+  await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? r.fulfill({ status: 502, body: 'bad gateway' }) : r.continue());
+  writeOutside('Outside, reload fails'); await page.waitForTimeout(3500);
+  expect('a failed reload is not called a reload', !(await page.locator('#notice.show').allInnerTexts()).join('').includes('has been reloaded'));
+  await page.locator('[data-path="person.headline"]').fill('typed after a failed reload'); await page.waitForTimeout(1500);
+  expect('a failed reload does not lead to overwriting', nameOnDisk() === 'Outside, reload fails' && await asked());
+  await page.unroute('**/api/cv?*');
+  if (await asked()) await page.getByRole('button', { name: 'Use the new version' }).click();
+  await page.waitForTimeout(800);
+  expect('Use the new version opens it', (await nameField.inputValue()) === 'Outside, reload fails');
+
+  const get = slow(1500);
+  await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? get(r) : r.continue());
+  writeOutside('Outside, slow reload'); await page.waitForTimeout(2800);
+  await nameField.fill('Typed during the reload'); await page.waitForTimeout(3000);
+  expect('typing during a slow reload loses neither version', nameOnDisk() === 'Outside, slow reload' && (await nameField.inputValue()) === 'Typed during the reload' && await asked());
+  await page.unroute('**/api/cv?*');
+  if (await asked()) await page.getByRole('button', { name: 'Keep mine' }).click();
+  await page.waitForTimeout(800);
+
+  // Deleting straight after typing: the waiting save must not write the file again.
+  const remove = slow(1000);
+  await page.route('**/api/cv?*', r => r.request().method() === 'DELETE' ? remove(r) : r.continue());
+  await page.evaluate(() => { cv.person.name = 'Late'; changed(); return deleteProfile(); }); await page.waitForTimeout(1000);
+  expect('a deleted CV stays deleted', !fs.existsSync(openPath));
   expect('no JS errors', errors.length === 0, errors.join(' | '));
   expect('local edit/import/export made no off-device requests', remoteRequests.length === 0, remoteRequests.join(' | '));
   await browser.close();
