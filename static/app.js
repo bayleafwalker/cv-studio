@@ -106,6 +106,9 @@ function stampOf(id) { return (profiles.find(p => p.id === id) || {}).mtime || n
 function outsideChange() {
   if (!dirty) { loadProfile(profile, true).then(() => tell('This CV was updated somewhere else (probably the GPT) and has been reloaded.')); return; }
   waiting = true; clearTimeout(saveTimer);
+  askWhichVersion();
+}
+function askWhichVersion() {
   status.textContent = 'Not saved — choose which version to keep.';
   tell('This CV was changed somewhere else (probably the GPT) while you were editing. Nothing has been saved over.<button onclick="keepMine()">Keep mine</button><button onclick="useNewVersion()">Use the new version</button>');
 }
@@ -250,6 +253,7 @@ async function loadProfile(id, quiet = false) {
 }
 async function save() {
   clearTimeout(saveTimer);
+  if (waiting) { askWhichVersion(); return; }  // openedStamp is already the other version's, so the server would accept this
   const headers = {'Content-Type': 'application/json'};
   if (openedStamp) headers['If-Unmodified-Since'] = String(openedStamp);  // never overwrite a version this page has not seen
   const r = await fetch('/api/cv?profile=' + encodeURIComponent(profile), {method: 'PUT', headers, body: JSON.stringify(cv)});
@@ -263,6 +267,8 @@ async function save() {
   if (switched) render();
   ok('Saved on this computer at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '.');
 }
+// False when the open CV still has unsaved changes; the page is already saying why.
+async function settled() { if (dirty) await save(); return !dirty; }
 async function createProfile(name, data) {
   const r = await fetch('/api/profiles', json({name, cv: data}));
   if (!r.ok) { fail(await r.text()); return false; }
@@ -275,14 +281,14 @@ async function newProfile() {
   const current = (profiles.find(p => p.id === profile) || {}).label || 'My CV';
   const name = prompt('Name for the copy', current === 'Example CV' ? 'My CV 2' : current + ' 2');
   if (!name) return;
-  if (dirty) await save();
+  if (!await settled()) return;
   if (await createProfile(name, cv)) ok('Copy saved. You are now editing the copy.');
 }
 async function renameProfile() {
   const info = profiles.find(p => p.id === profile) || {};
   const name = prompt('New name for this CV', info.label || '');
   if (!name || name === info.label) return;
-  if (dirty) await save();
+  if (!await settled()) return;
   const r = await fetch('/api/rename', json({profile, name}));
   if (!r.ok) { fail(await r.text()); return; }
   profile = (await r.json()).profile; await reloadProfiles(); render(); ok('Renamed.');
@@ -309,7 +315,7 @@ async function importFile(file) {
   catch (error) { fail(`${file.name} is not valid JSON: ${error.message}\n\nIf ChatGPT wrote it, paste this message back and ask for the complete corrected file.`); return; }
   const r = await fetch('/api/preview', json(imported));
   if (!r.ok) { fail(`${file.name} cannot be used: ${await r.text()}`); return; }
-  if (dirty) await save();
+  if (!await settled()) return;
   if (await createProfile(file.name, imported)) ok(`${file.name} opened and saved as its own CV.`);
 }
 document.querySelector('#backup-file').onchange = e => { importFile(e.target.files[0]); e.target.value = ''; };

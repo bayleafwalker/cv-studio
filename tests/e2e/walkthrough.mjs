@@ -85,6 +85,26 @@ try {
   // Remove + undo, reorder, rename.
   await page.locator('[data-remove="contact.0"]').click(); await page.locator('#notice button').click(); await page.waitForTimeout(300);
   expect('undo restores', (await page.evaluate(() => cv.contact[0].label)) === 'Email');
+
+  // A CV rewritten elsewhere is never saved over before the person has chosen, whatever they click.
+  await page.waitForTimeout(1500);
+  const openId = await page.evaluate(() => profile), openPath = path.join(scratch, await page.evaluate(() => profiles.find(p => p.id === profile).file));
+  const nameOnDisk = () => JSON.parse(fs.readFileSync(openPath, 'utf8')).person.name;
+  const asked = async () => (await page.locator('#notice.show').innerText().catch(() => '')).includes('while you were editing');
+  const outside = JSON.parse(fs.readFileSync(openPath, 'utf8')); outside.person.name = 'Written elsewhere';
+  fs.writeFileSync(openPath, JSON.stringify(outside));
+  await page.locator('[data-path="person.name"]').fill('Written here'); await page.waitForTimeout(1500);
+  expect('conflict asks which version to keep', await asked() && nameOnDisk() === 'Written elsewhere');
+  await page.evaluate(() => hush());
+  await page.getByRole('button', { name: 'Save now' }).click(); await page.waitForTimeout(500);
+  expect('Save now asks again instead of overwriting', await asked() && nameOnDisk() === 'Written elsewhere', nameOnDisk());
+  await page.locator('[data-profile]').selectOption('From ChatGPT'); await page.waitForTimeout(800);
+  expect('switching CV does not overwrite', nameOnDisk() === 'Written elsewhere' && (await page.evaluate(() => profile)) === openId, nameOnDisk());
+  const before = fs.readdirSync(path.join(scratch, 'profiles')).length;
+  await page.evaluate(() => { window.prompt = () => 'Copy during conflict'; return newProfile(); }); await page.waitForTimeout(300);
+  expect('copying waits for the choice', fs.readdirSync(path.join(scratch, 'profiles')).length === before && await asked());
+  await page.getByRole('button', { name: 'Keep mine' }).click(); await page.waitForTimeout(800);
+  expect('Keep mine saves this version', nameOnDisk() === 'Written here', nameOnDisk());
   expect('no JS errors', errors.length === 0, errors.join(' | '));
   expect('local edit/import/export made no off-device requests', remoteRequests.length === 0, remoteRequests.join(' | '));
   await browser.close();
