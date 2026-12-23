@@ -13,8 +13,10 @@ appropriate for its existing CV.
 
 - A nontechnical user edits their own content without seeing JSON, YAML, HTML,
   CSS, template variables, or build commands after start-up.
-- The app is local-only and has no authentication, cloud storage, analytics or
-  external calls. It binds to `127.0.0.1` only.
+- By default the app is local-only and has no authentication, cloud storage,
+  analytics or external calls. It binds to `127.0.0.1` only.
+- Hosted mode (below) is a separate, explicitly configured deployment. Nothing
+  in it applies to, or weakens, the local default.
 - The new editor lives in `editor-workspace/` and does not modify the parent
   generator's content, templates or deliverables.
 - The initial scope is English and the compact classic style family, with a data
@@ -36,6 +38,19 @@ appropriate for its existing CV.
    available, PDF. Browser printing is the fallback PDF path.
 6. The editor shall include fictional sample content only as a starting point;
    users can replace it entirely.
+
+## Hosted mode
+
+The same server may be run as an internal service (`CV_STUDIO_PERSONS=1`). It
+changes these local-mode boundaries and no others:
+
+- CVs are stored on the server, one folder per person, and the editor says so.
+- Choosing a person in the editor is not authentication. The editor must only
+  be reachable from a trusted network.
+- A public route may expose the agent API only, with a bearer token on every
+  data request. The editor is never public.
+- With OAuth configured, the server calls the configured identity provider to
+  check tokens.
 
 ## Acceptance criteria
 

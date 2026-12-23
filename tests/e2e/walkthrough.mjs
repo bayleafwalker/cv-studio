@@ -129,7 +129,9 @@ try {
 
   const get = slow(1500);
   await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? get(r) : r.continue());
-  writeOutside('Outside, slow reload'); await page.waitForTimeout(2800);
+  // Type only once the reload is on its way; how long that takes depends on where the folder watch is.
+  const reload = () => page.waitForRequest(r => r.method() === 'GET' && r.url().includes('/api/cv?'));
+  let started = reload(); writeOutside('Outside, slow reload'); await started;
   await nameField.fill('Typed during the reload'); await page.waitForTimeout(3000);
   expect('typing during a slow reload loses neither version', nameOnDisk() === 'Outside, slow reload' && (await nameField.inputValue()) === 'Typed during the reload' && await asked());
   await page.unroute('**/api/cv?*');
@@ -141,6 +143,67 @@ try {
   await page.route('**/api/cv?*', r => r.request().method() === 'DELETE' ? remove(r) : r.continue());
   await page.evaluate(() => { cv.person.name = 'Late'; changed(); return deleteProfile(); }); await page.waitForTimeout(1000);
   expect('a deleted CV stays deleted', !fs.existsSync(openPath));
+  // Requests that get no answer, or whose answer is lost, leave one CV and ask no question about the page's own change.
+  await page.unroute('**/api/cv?*'); await page.waitForTimeout(500);
+  await page.evaluate(() => { patience = 800; });
+  const files = () => fs.readdirSync(path.join(scratch, 'profiles')).sort();
+  const open = () => page.evaluate(() => profile);
+  const onDisk = () => { try { return JSON.parse(fs.readFileSync(path.join(scratch, page_file), 'utf8')).person.name; } catch { return '(no such file)'; } };
+  let page_file;
+  const refresh = async () => { page_file = await page.evaluate(() => profiles.find(p => p.id === profile).file); };
+  // The server does the work, the page hears nothing.
+  const lose = async route => { await route.fetch(); await route.abort(); };
+  const cvRoute = (method, handler) => page.route('**/api/cv?*', r => r.request().method() === method ? handler(r) : r.continue());
+
+  await page.locator('[data-profile]').selectOption('sample'); await page.waitForTimeout(800);
+  let count = files().length, lost = 0;
+  await cvRoute('PUT', r => lost++ ? r.continue() : lose(r));
+  await nameField.fill('First save, reply lost'); await page.waitForTimeout(6000); await refresh();
+  expect('a lost first save of the example is retried into one CV', files().length === count + 1 && onDisk() === 'First save, reply lost' && !(await asked()), `${files().length - count} new`);
+  await page.unroute('**/api/cv?*');
+
+  let down = true;
+  await cvRoute('PUT', r => down ? lose(r) : r.continue());
+  await page.route('**/api/profiles', r => down ? r.abort() : r.continue());
+  await nameField.fill('Sent'); await page.waitForTimeout(1500); await nameField.fill('Sent, then more'); await page.waitForTimeout(1500);
+  down = false; await page.waitForTimeout(4000);
+  expect('saving is retried, without asking about its own change', onDisk() === 'Sent, then more' && !(await asked()) && (await status()).startsWith('Saved'), onDisk());
+  await page.unroute('**/api/cv?*'); await page.unroute('**/api/profiles');
+
+  let hang = true;
+  await cvRoute('PUT', r => hang ? (hang = false) : r.continue());  // the first one is simply never answered
+  await nameField.fill('After a hung save'); await page.waitForTimeout(6000);
+  expect('a save that is never answered does not block later ones', onDisk() === 'After a hung save', onDisk());
+  await page.unroute('**/api/cv?*');
+
+  count = files().length;
+  await page.route('**/api/rename', lose);
+  await page.evaluate(() => { window.prompt = () => 'Renamed once'; return renameProfile(); }); await page.waitForTimeout(4000);
+  await page.unroute('**/api/rename');
+  await nameField.fill('Typed after the rename'); await page.waitForTimeout(1500); await refresh();
+  expect('a lost rename leaves one CV under the new name', files().length === count && (await open()) === 'Renamed once' && onDisk() === 'Typed after the rename', files().join());
+
+  await page.evaluate(() => createProfile('Slow one', cv)); await page.evaluate(() => createProfile('Quick one', cv));
+  await page.route('**/api/cv?profile=Slow*', slow(600));
+  await page.evaluate(() => { loadProfile('Slow one'); return new Promise(r => setTimeout(r, 100)).then(() => loadProfile('Quick one')); }); await page.waitForTimeout(1500);
+  expect('a slow open does not replace a newer one', (await open()) === 'Quick one', await open());
+  await page.unroute('**/api/cv?profile=Slow*');
+  await page.evaluate(() => loadProfile('Slow one')); await page.waitForTimeout(500); await refresh();
+  await page.route('**/api/cv?profile=Slow*', slow(1500));
+  started = reload();
+  fs.writeFileSync(path.join(scratch, page_file), JSON.stringify({ ...sample, person: { ...sample.person, name: 'Changed elsewhere' } })); await started;
+  await page.evaluate(() => loadProfile('Quick one')); await page.waitForTimeout(2500);
+  expect('a slow reload does not replace a CV opened meanwhile', (await open()) === 'Quick one', await open());
+  await page.unroute('**/api/cv?profile=Slow*');
+  await page.evaluate(() => loadProfile('Slow one')); await page.waitForTimeout(800);
+
+  await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? r.fulfill({ status: 502, body: 'bad gateway' }) : r.continue());
+  await page.evaluate(() => deleteProfile()); await page.waitForTimeout(3500);
+  expect('a deleted CV leaves the screen when no other can be opened', await page.locator('#form input').count() === 0 && !files().some(f => f.startsWith('Slow one')), files().join());
+  await page.getByRole('button', { name: 'Save now' }).click(); await page.waitForTimeout(500);
+  expect('and Save now does not write it again', !files().some(f => f.startsWith('Slow one')));
+  await page.unroute('**/api/cv?*');
+
   expect('no JS errors', errors.length === 0, errors.join(' | '));
   expect('local edit/import/export made no off-device requests', remoteRequests.length === 0, remoteRequests.join(' | '));
   await browser.close();
