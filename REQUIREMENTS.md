@@ -44,11 +44,14 @@ appropriate for its existing CV.
 The same server may be run as an internal service (`CV_STUDIO_PERSONS=1`). It
 changes these local-mode boundaries and no others:
 
+- It may listen beyond loopback; the container image binds `0.0.0.0`.
 - CVs are stored on the server, one folder per person, and the editor says so.
 - Choosing a person in the editor is not authentication. The editor must only
   be reachable from a trusted network.
 - A public route may expose the agent API only, with a bearer token on every
-  data request. The editor is never public.
+  data request. The editor is never public. This holds only if the gateway
+  marks public requests with `X-CV-Studio-Public: 1` (or the configured header);
+  an unmarked request is served as a trusted one.
 - With OAuth configured, the server calls the configured identity provider to
   check tokens.
 

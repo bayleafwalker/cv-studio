@@ -197,6 +197,31 @@ try {
   await page.unroute('**/api/cv?profile=Slow*');
   await page.evaluate(() => loadProfile('Slow one')); await page.waitForTimeout(800);
 
+  // Typing and switching at once: the CV switched to still notices outside changes.
+  await nameField.fill('Typed, then switched'); await page.evaluate(() => loadProfile('Quick one')); await page.waitForTimeout(800); await refresh();
+  fs.writeFileSync(path.join(scratch, page_file), JSON.stringify({ ...sample, person: { ...sample.person, name: 'Agent wrote this' } }));
+  await nameField.fill('Typed over it'); await page.waitForTimeout(3500);
+  expect('a CV opened straight after typing still asks before overwriting', await asked() && onDisk() === 'Agent wrote this', onDisk());
+  if (await asked()) await page.getByRole('button', { name: 'Use the new version' }).click();
+  await page.waitForTimeout(800);
+  await page.route('**/api/cv?profile=Slow*', r => r.request().method() === 'GET' ? slow(4000)(r) : r.continue());
+  await refresh(); const left = page_file;
+  await page.evaluate(() => { patience = 15000; });
+  await nameField.fill('Typed before leaving');
+  await page.evaluate(() => { loadProfile('Slow one'); }); await page.waitForTimeout(600);
+  fs.writeFileSync(path.join(scratch, left), JSON.stringify({ ...sample, person: { ...sample.person, name: 'Agent wrote the one left' } })); await page.waitForTimeout(6000);
+  expect('a change to the CV being left does not cancel the switch', (await open()) === 'Slow one', await open());
+  await page.unroute('**/api/cv?profile=Slow*');
+  await page.evaluate(() => { patience = 800; });
+
+  // Another CV asked for while a delete cannot load anything: the deleted one still leaves the screen.
+  await page.evaluate(() => createProfile('Doomed', cv));
+  await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? new Promise(done => setTimeout(done, 300)).then(() => r.fulfill({ status: 502, body: 'bad gateway' })) : r.continue());
+  await page.evaluate(() => { deleteProfile(); setTimeout(() => loadProfile('Quick one'), 150); }); await page.waitForTimeout(3000);
+  expect('a deleted CV leaves the screen even if another open was asked for meanwhile', await page.locator('#form input').count() === 0);
+  await page.unroute('**/api/cv?*');
+  await page.evaluate(() => loadProfile('Slow one')); await page.waitForTimeout(800);
+
   await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? r.fulfill({ status: 502, body: 'bad gateway' }) : r.continue());
   await page.evaluate(() => deleteProfile()); await page.waitForTimeout(3500);
   expect('a deleted CV leaves the screen when no other can be opened', await page.locator('#form input').count() === 0 && !files().some(f => f.startsWith('Slow one')), files().join());

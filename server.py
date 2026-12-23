@@ -570,8 +570,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer"); self.send_header("Cache-Control", "no-store")
         for name, value in getattr(self, "extra_headers", []): self.send_header(name, value)
+        self.audit(status)  # before the reply goes out, so a request that was answered is always on record
         self.end_headers(); self.wfile.write(body)
-        self.audit(status)
 
     server_version = "CVStudio"  # no Python/BaseHTTP version leak
     sys_version = ""
