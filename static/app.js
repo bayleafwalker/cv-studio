@@ -390,6 +390,7 @@ async function deleteProfile() {
   const deleted = await exclusive(async () => {
     await reconcile();
     if (gone) return false;
+    if (profile !== removed) { fail('This CV was renamed meanwhile, so nothing was deleted. Try again.'); return false; }
     let r;
     try {
       r = await ask('/api/cv?profile=' + encodeURIComponent(removed), {method: 'DELETE'});
@@ -401,8 +402,9 @@ async function deleteProfile() {
     }
     if (!r.ok) {
       const why = await r.text();
+      unanswered = {stamp: openedStamp, deleting: true};  // nothing is written until the list says it is still there
       await reloadProfiles();
-      if (profiles.some(p => p.id === removed)) { fail(why); return false; }  // else it was already gone
+      if (profiles.some(p => p.id === removed)) { unanswered = null; fail(why); return false; }  // else it was already gone
     }
     forgetDeleted();
     return true;

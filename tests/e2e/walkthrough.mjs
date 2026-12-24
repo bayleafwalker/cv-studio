@@ -319,6 +319,15 @@ try {
   expect('a CV already gone when deleted is not written back', !exists('Delete already gone') && (await open()) !== 'Delete already gone', `${await open()} | ${files().join()}`);
   await page.unroute('**/api/cv?*');
 
+  await make('Rename then delete');
+  const slowRename = slow(1000);
+  await page.route('**/api/rename', slowRename);
+  await page.evaluate(() => { window.prompt = () => 'Renamed before delete'; renameProfile(); setTimeout(deleteProfile, 200); }); await page.waitForTimeout(2500);
+  await typeName('Typed after the rename'); await page.waitForTimeout(1500);
+  const renamedFile = files().find(f => f.startsWith('Renamed before delete'));
+  expect('a delete overtaken by a rename deletes nothing and keeps saving', (await open()) === 'Renamed before delete' && !!renamedFile && fs.readFileSync(path.join(scratch, 'profiles', renamedFile), 'utf8').includes('Typed after the rename'), `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/rename');
+
   expect('no JS errors', errors.length === 0, errors.join(' | '));
   expect('local edit/import/export made no off-device requests', remoteRequests.length === 0, remoteRequests.join(' | '));
   await browser.close();
