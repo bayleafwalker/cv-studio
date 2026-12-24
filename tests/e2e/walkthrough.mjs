@@ -222,6 +222,47 @@ try {
   await page.unroute('**/api/cv?*');
   await page.evaluate(() => loadProfile('Slow one')); await page.waitForTimeout(800);
 
+  // A gateway error says nothing about whether the request was carried out.
+  const gateway = { status: 502, body: 'bad gateway' };
+  const rename = name => page.evaluate(n => { window.prompt = () => n; return renameProfile(); }, name);
+  await page.evaluate(() => { patience = 15000; return createProfile('Gateway', cv); });
+  let total = files().length;
+  await page.route('**/api/rename', async r => { await r.fetch(); await r.fulfill(gateway); });
+  await rename('Gateway renamed'); await page.waitForTimeout(3500);
+  await page.unroute('**/api/rename');
+  await nameField.fill('Typed after the gateway error'); await page.waitForTimeout(1500); await refresh();
+  expect('a rename answered by a gateway error leaves one CV', files().length === total && (await open()) === 'Gateway renamed' && onDisk() === 'Typed after the gateway error', files().join());
+
+  let checking = false, sent = 0;
+  await page.route('**/api/cv?*', async r => {
+    const method = r.request().method();
+    if (method === 'PUT' && !sent++) { await lose(r); checking = true; }
+    else if (method === 'GET' && checking) await r.fulfill(gateway);
+    else await r.continue();
+  });
+  await nameField.fill('Sent once'); await page.waitForTimeout(1500); await nameField.fill('Sent once, then more'); await page.waitForTimeout(3500);
+  checking = false; await page.waitForTimeout(4000);
+  expect('a failed check after a lost save is made again', !(await asked()) && onDisk() === 'Sent once, then more', onDisk());
+  await page.unroute('**/api/cv?*');
+  if (await asked()) await page.getByRole('button', { name: 'Keep mine' }).click();
+  await page.waitForTimeout(800);
+
+  total = files().length;
+  await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? slow(2000)(r) : r.continue());
+  await refresh();
+  const reloading = page.waitForRequest(r => r.method() === 'GET' && r.url().includes('/api/cv?'));
+  fs.writeFileSync(path.join(scratch, page_file), JSON.stringify({ ...sample, person: { ...sample.person, name: 'Changed before rename' } })); await reloading;
+  await page.waitForTimeout(300); await rename('Renamed during reload'); await page.waitForTimeout(3500);
+  expect('a rename during a slow reload stays on screen', (await open()) === 'Renamed during reload' && files().length === total, `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/cv?*');
+  await page.evaluate(() => loadProfile('Renamed during reload')); await page.waitForTimeout(800);
+
+  await page.route('**/api/cv?*', r => r.request().method() === 'DELETE' ? remove(r) : r.continue());
+  await page.evaluate(() => { deleteProfile(); setTimeout(() => loadProfile('Quick one'), 200); }); await page.waitForTimeout(3000);
+  expect('a CV picked while another is being deleted is the one opened', (await open()) === 'Quick one', await open());
+  await page.unroute('**/api/cv?*');
+  await page.evaluate(() => { patience = 800; return loadProfile('Slow one'); }); await page.waitForTimeout(800);
+
   await page.route('**/api/cv?*', r => r.request().method() === 'GET' ? r.fulfill({ status: 502, body: 'bad gateway' }) : r.continue());
   await page.evaluate(() => deleteProfile()); await page.waitForTimeout(3500);
   expect('a deleted CV leaves the screen when no other can be opened', await page.locator('#form input').count() === 0 && !files().some(f => f.startsWith('Slow one')), files().join());

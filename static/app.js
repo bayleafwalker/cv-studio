@@ -107,6 +107,8 @@ let wanted = null, opening = 0, unanswered = null, gone = false;
 let patience = 15000;  // milliseconds before a request that gets no answer is given up
 // The open CV got a new name. A switch already under way still counts as wanting something else.
 function openAs(id) { if (wanted === profile) wanted = id; profile = id; }
+// A rename makes a reload of the open CV that is still on its way out of date: its reply names the old file.
+function renamedTo(id) { if (wanted === profile) opening++; openAs(id); }
 function ask(url, options = {}) { return fetch(url, {...options, signal: AbortSignal.timeout(patience)}); }
 const where = () => meta.hosted ? 'on the server' : 'on this computer';
 function changed() { if (gone) return; dirty = true; edits++; clearTimeout(saveTimer); if (otherStamp) heldBack(); else { status.textContent = 'Saving…'; saveTimer = setTimeout(save, 700); } updatePreview(); }
@@ -300,12 +302,15 @@ async function reconcile() {
   const here = profiles.find(p => p.id === profile);
   if (body === undefined) {  // a rename keeps the file's stamp
     const moved = !here && profiles.find(p => p.mtime === stamp);
-    if (moved) { openAs(moved.id); render(); }
+    if (moved) { renamedTo(moved.id); render(); }
+    else if (here) tell('The CV was not renamed. Try again.');
   } else {
     // Saving the example makes a new CV, so then the one to look for is a CV that was not there before.
     const candidates = profile === 'sample' ? profiles.filter(p => !before.includes(p.id) && !p.error) : here ? [here] : [];
     for (const p of candidates) {
       const r = await ask('/api/cv?profile=' + encodeURIComponent(p.id));
+      // Only "there is no such readable CV" answers the question; any other failure leaves it open.
+      if (!r.ok && r.status !== 404) throw new Error('check failed');
       if (!r.ok || JSON.stringify(await r.json()) !== body) continue;
       const switched = p.id !== profile;
       openAs(p.id); openedStamp = p.mtime;
@@ -323,6 +328,7 @@ async function writeCV() {
   let r, d;
   try {
     r = await ask('/api/cv?profile=' + encodeURIComponent(profile), {method: 'PUT', headers, body});
+    if (r.status >= 500) throw new Error('no usable reply');  // a gateway error says nothing about the write
     d = await r.json();
   } catch (error) { unanswered = sent; throw error; }
   if (r.status === 409) { outsideChange(d.mtime); return; }
@@ -361,16 +367,17 @@ async function renameProfile() {
     let r, renamed;
     try {
       r = await ask('/api/rename', json({profile, name}));
+      if (r.status >= 500) throw new Error('no usable reply');  // a gateway error says nothing about the rename
       renamed = r.ok ? (await r.json()).profile : await r.text();
     } catch (error) { unanswered = {stamp: openedStamp}; throw error; }
     if (!r.ok) { fail(renamed); return; }
-    openAs(renamed); await reloadProfiles(); render(); ok('Renamed.');
+    renamedTo(renamed); await reloadProfiles(); render(); ok('Renamed.');
   });
 }
 async function deleteProfile() {
   const info = profiles.find(p => p.id === profile) || {};
   if (!confirm(`Delete "${info.label}" (${info.file})? This cannot be undone.`)) return;
-  const removed = profile;
+  const removed = profile, asked = opening;
   const deleted = await exclusive(async () => {
     const r = await ask('/api/cv?profile=' + encodeURIComponent(removed), {method: 'DELETE'});
     if (!r.ok) { fail(await r.text()); return false; }
@@ -379,6 +386,7 @@ async function deleteProfile() {
   });
   if (!deleted) return;
   await reloadProfiles().catch(() => {});
+  if (opening !== asked) return;  // another CV was picked meanwhile; that one is what gets opened
   for (const next of [profiles.some(p => p.id === 'my-cv') ? 'my-cv' : 'sample', 'sample']) {
     const mine = opening + 1;
     if (await loadProfile(next, true)) { ok('Deleted.'); return; }
@@ -389,7 +397,7 @@ async function deleteProfile() {
 // Nothing can be opened in place of a deleted CV, so it must not stay on the screen as if it still existed.
 function closeDeleted() {
   clearTimeout(previewTimer);
-  form.innerHTML = '<p class="hint">That CV was deleted, and no other could be opened. Reload the page to go on.</p>';
+  form.innerHTML = '<p class="hint">That CV was deleted, and no other was opened. Reload the page to go on.</p>';
   preview.srcdoc = ''; document.querySelector('#pagecount').textContent = '';
 }
 async function leave() {
