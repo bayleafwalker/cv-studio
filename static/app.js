@@ -101,7 +101,17 @@ let previewTimer, saveTimer, dirty = false;
 // otherStamp is set while someone else's version waits for the person's choice; nothing is saved until then.
 // edits counts changes, so a slow reply can tell whether something was typed after its request left.
 let openedStamp = null, otherStamp = null, edits = 0, saving = null, reloading = false;
-function changed() { dirty = true; edits++; clearTimeout(saveTimer); if (otherStamp) heldBack(); else { status.textContent = 'Saving…'; saveTimer = setTimeout(save, 700); } updatePreview(); }
+// wanted is the CV most recently asked for; opening numbers the requests, so a slow older one is dropped.
+// unanswered is a save or rename whose reply never came: the server may or may not have done it.
+let wanted = null, opening = 0, unanswered = null, gone = false;
+let patience = 15000;  // milliseconds before a request that gets no answer is given up
+// The open CV got a new name. A switch already under way still counts as wanting something else.
+function openAs(id) { if (wanted === profile) wanted = id; profile = id; }
+// A rename makes a reload of the open CV that is still on its way out of date: its reply names the old file.
+function renamedTo(id) { if (wanted === profile) opening++; openAs(id); }
+function ask(url, options = {}) { return fetch(url, {...options, signal: AbortSignal.timeout(patience)}); }
+const where = () => meta.hosted ? 'on the server' : 'on this computer';
+function changed() { if (gone) return; dirty = true; edits++; clearTimeout(saveTimer); if (otherStamp) heldBack(); else { status.textContent = 'Saving…'; saveTimer = setTimeout(save, 700); } updatePreview(); }
 function heldBack() { status.textContent = 'Not saved — choose which version to keep.'; }
 function stampOf(id) { return (profiles.find(p => p.id === id) || {}).mtime || null; }
 function setOther(stamp) { otherStamp = stamp; document.querySelector('#conflict').classList.toggle('show', !!stamp); }
@@ -114,6 +124,7 @@ async function exclusive(work) {
 }
 // Someone else — usually the GPT through PUT /api/cv — rewrote the CV that is open here.
 async function outsideChange(stamp) {
+  if (wanted !== profile && !dirty) return;  // another CV is being opened; a reload of this one must not replace it
   if (dirty) { clearTimeout(saveTimer); setOther(stamp); heldBack(); return; }
   if (reloading) return;
   reloading = true;
@@ -242,51 +253,93 @@ function follow(path, smooth = true) {
 form.addEventListener('focusin', e => follow(e.target.dataset.path || e.target.dataset.bullets || e.target.dataset.items));
 window.addEventListener('resize', fitPreview);
 
-async function reloadProfiles() { profiles = await fetch('/api/profiles').then(r => r.json()); profiles.forEach(p => known.add(p.id)); renderProfiles(); }
+async function reloadProfiles() { profiles = await ask('/api/profiles').then(r => r.json()); profiles.forEach(p => known.add(p.id)); renderProfiles(); }
 // True when the CV is open. Until then the page keeps what it holds, with the stamp that belongs to it.
 async function loadProfile(id, quiet = false) {
-  if (!await settled()) { renderProfiles(); return false; }
+  const mine = ++opening;
+  wanted = id;
+  const superseded = () => mine !== opening;
+  const abandon = () => { wanted = profile; if (gone) closeDeleted(); else renderProfiles(); return false; };
+  if (!await settled()) return superseded() ? false : abandon();
+  if (superseded()) return false;
   const at = edits;
-  let r, stamp, loaded;
+  let r, stamp, loaded, why;
   try {
     await reloadProfiles();  // the stamp is read before the content, so it can only ever look older, never newer
     stamp = stampOf(id);
-    r = await fetch('/api/cv?profile=' + encodeURIComponent(id));
-    if (r.ok) loaded = await r.json();
-  } catch { fail('The CV could not be opened because the server could not be reached. Try again in a moment.'); renderProfiles(); return false; }
+    r = await ask('/api/cv?profile=' + encodeURIComponent(id));
+    if (r.ok) loaded = await r.json(); else why = await r.text();
+  } catch {
+    if (superseded()) return false;
+    fail('The CV could not be opened because the server could not be reached. Try again in a moment.'); return abandon();
+  }
+  if (superseded()) return false;
   if (!r.ok) {
     const info = profiles.find(p => p.id === id) || {};
-    fail(`${info.file || id} cannot be opened.\n${await r.text()}\n\nFix the file and save it; this page notices the change by itself. If ChatGPT wrote it, paste this message back to ChatGPT and ask for a corrected file.`);
-    renderProfiles();
-    return false;
+    fail(`${info.file || id} cannot be opened.\n${why}\n\nFix the file and save it; this page notices the change by itself. If ChatGPT wrote it, paste this message back to ChatGPT and ask for a corrected file.`);
+    return abandon();
   }
   if (edits !== at || saving) return loadProfile(id, quiet);  // something was typed meanwhile: save that first
   undoStack.length = 0;  // the stack holds paths into the CV that is being closed
   setOther(null); problem.classList.remove('show');
-  cv = loaded; profile = id; openedStamp = stamp; render(); updatePreview(); hush();
-  if (!quiet) ok('Opened from this computer.');
+  cv = loaded; profile = wanted = id; openedStamp = stamp; unanswered = null; gone = false; render(); updatePreview(); hush();
+  if (!quiet) ok(`Opened ${meta.hosted ? 'from the server' : 'from this computer'}.`);
   return true;
 }
 async function save() {
   clearTimeout(saveTimer);
+  if (gone) return;  // the CV on screen was deleted; saving would write it again
   if (saving) { await saving; return dirty ? save() : undefined; }
   if (otherStamp) { heldBack(); return; }
   await exclusive(writeCV);
 }
+// Finds out what became of a request that got no answer, before anything else is written: otherwise a
+// save or rename that did arrive is taken for someone else's change, or is made a second time.
+async function reconcile() {
+  if (!unanswered) return;
+  const {body, before, stamp} = unanswered;
+  await reloadProfiles();
+  const here = profiles.find(p => p.id === profile);
+  if (body === undefined) {  // a rename keeps the file's stamp
+    const moved = !here && profiles.find(p => p.mtime === stamp);
+    if (moved) { renamedTo(moved.id); render(); }
+    else if (here) tell('The CV was not renamed. Try again.');
+  } else {
+    // Saving the example makes a new CV, so then the one to look for is a CV that was not there before.
+    const candidates = profile === 'sample' ? profiles.filter(p => !before.includes(p.id) && !p.error) : here ? [here] : [];
+    for (const p of candidates) {
+      const r = await ask('/api/cv?profile=' + encodeURIComponent(p.id));
+      // Only "there is no such readable CV" answers the question; any other failure leaves it open.
+      if (!r.ok && r.status !== 404) throw new Error('check failed');
+      if (!r.ok || JSON.stringify(await r.json()) !== body) continue;
+      const switched = p.id !== profile;
+      openAs(p.id); openedStamp = p.mtime;
+      if (switched) render();
+      break;
+    }
+  }
+  unanswered = null;
+}
 async function writeCV() {
-  const at = edits, headers = {'Content-Type': 'application/json'};
+  await reconcile();
+  const at = edits, body = JSON.stringify(cv), headers = {'Content-Type': 'application/json'};
   if (openedStamp) headers['If-Unmodified-Since'] = String(openedStamp);  // never overwrite a version this page has not seen
-  const r = await fetch('/api/cv?profile=' + encodeURIComponent(profile), {method: 'PUT', headers, body: JSON.stringify(cv)});
-  const d = await r.json();
+  const sent = {body, before: profiles.map(p => p.id)};
+  let r, d;
+  try {
+    r = await ask('/api/cv?profile=' + encodeURIComponent(profile), {method: 'PUT', headers, body});
+    if (r.status >= 500) throw new Error('no usable reply');  // a gateway error says nothing about the write
+    d = await r.json();
+  } catch (error) { unanswered = sent; throw error; }
   if (r.status === 409) { outsideChange(d.mtime); return; }
   if (!r.ok) { fail('Not saved yet: ' + d.errors.join(' ')); return; }
   openedStamp = d.mtime || null;
   if (edits === at) dirty = false;
   const switched = d.profile !== profile;
-  profile = d.profile;
+  openAs(d.profile);
   await reloadProfiles();
   if (switched) render();
-  if (!dirty) ok('Saved on this computer at ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '.');
+  if (!dirty) ok(`Saved ${where()} at ` + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '.');
 }
 // False when the open CV still has unsaved changes; the page is already saying why.
 async function settled() { if (dirty || saving) await save(); return !dirty; }
@@ -310,24 +363,42 @@ async function renameProfile() {
   if (!name || name === info.label) return;
   if (!await settled()) return;
   await exclusive(async () => {
-    const r = await fetch('/api/rename', json({profile, name}));
-    if (!r.ok) { fail(await r.text()); return; }
-    profile = (await r.json()).profile; await reloadProfiles(); render(); ok('Renamed.');
+    await reconcile();
+    let r, renamed;
+    try {
+      r = await ask('/api/rename', json({profile, name}));
+      if (r.status >= 500) throw new Error('no usable reply');  // a gateway error says nothing about the rename
+      renamed = r.ok ? (await r.json()).profile : await r.text();
+    } catch (error) { unanswered = {stamp: openedStamp}; throw error; }
+    if (!r.ok) { fail(renamed); return; }
+    renamedTo(renamed); await reloadProfiles(); render(); ok('Renamed.');
   });
 }
 async function deleteProfile() {
   const info = profiles.find(p => p.id === profile) || {};
   if (!confirm(`Delete "${info.label}" (${info.file})? This cannot be undone.`)) return;
+  const removed = profile, asked = opening;
   const deleted = await exclusive(async () => {
-    const r = await fetch('/api/cv?profile=' + encodeURIComponent(profile), {method: 'DELETE'});
+    const r = await ask('/api/cv?profile=' + encodeURIComponent(removed), {method: 'DELETE'});
     if (!r.ok) { fail(await r.text()); return false; }
-    clearTimeout(saveTimer); dirty = false; setOther(null);  // a save still waiting would write the file again
+    clearTimeout(saveTimer); gone = true; dirty = false; unanswered = null; setOther(null);  // a save still waiting would write the file again
     return true;
   });
   if (!deleted) return;
-  await reloadProfiles();
-  await loadProfile(profiles.some(p => p.id === 'my-cv') ? 'my-cv' : 'sample', true);
-  ok('Deleted.');
+  await reloadProfiles().catch(() => {});
+  if (opening !== asked) return;  // another CV was picked meanwhile; that one is what gets opened
+  for (const next of [profiles.some(p => p.id === 'my-cv') ? 'my-cv' : 'sample', 'sample']) {
+    const mine = opening + 1;
+    if (await loadProfile(next, true)) { ok('Deleted.'); return; }
+    if (opening !== mine) return;  // the person asked for another CV meanwhile
+  }
+  closeDeleted();
+}
+// Nothing can be opened in place of a deleted CV, so it must not stay on the screen as if it still existed.
+function closeDeleted() {
+  clearTimeout(previewTimer);
+  form.innerHTML = '<p class="hint">That CV was deleted, and no other was opened. Reload the page to go on.</p>';
+  preview.srcdoc = ''; document.querySelector('#pagecount').textContent = '';
 }
 async function leave() {
   if (!await settled() && !confirm('Your last changes are not saved. Leave anyway?')) return;
@@ -396,7 +467,10 @@ let known = new Set();
 async function watchFolder() {
   try {
     const asked = openedStamp;
-    const latest = await fetch('/api/profiles').then(r => r.json());
+    const latest = await ask('/api/profiles').then(r => r.json());
+    // The server answers again, so send what is waiting. This also settles whether the lost request arrived,
+    // which has to be known before a changed or new file is put down to someone else.
+    if (unanswered && wanted === profile && !otherStamp && !saving) return dirty ? save() : exclusive(async () => { await reconcile(); ok('The server answers again.'); });
     const fresh = latest.filter(p => !known.has(p.id) && p.id !== 'sample');
     const removed = profiles.filter(p => !latest.some(q => q.id === p.id));
     const broke = latest.filter(p => p.error && !(profiles.find(q => q.id === p.id) || {}).error);
@@ -428,5 +502,7 @@ profiles = initial.profiles; templates = initial.templates; profile = meta.profi
 openedStamp = stampOf(profile);
 profiles.forEach(p => known.add(p.id));
 preview.srcdoc = initial.preview; render();
-ok(profile === 'sample' ? 'Ready. This is the example CV; start typing and your version is saved automatically.' : 'Ready — saved changes stay on this computer.');
+wanted = profile;
+if (meta.hosted) document.querySelector('#where').textContent = 'Your CVs are kept on this server.';
+ok(profile === 'sample' ? 'Ready. This is the example CV; start typing and your version is saved automatically.' : meta.hosted ? 'Ready — your changes are saved on the server.' : 'Ready — saved changes stay on this computer.');
 setInterval(watchFolder, 2500);
