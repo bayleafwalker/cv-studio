@@ -399,7 +399,11 @@ async function deleteProfile() {
       await reconcile();
       return false;
     }
-    if (!r.ok) { fail(await r.text()); return false; }
+    if (!r.ok) {
+      const why = await r.text();
+      await reloadProfiles();
+      if (profiles.some(p => p.id === removed)) { fail(why); return false; }  // else it was already gone
+    }
     forgetDeleted();
     return true;
   });

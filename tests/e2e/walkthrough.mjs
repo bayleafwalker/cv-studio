@@ -307,6 +307,18 @@ try {
   expect('a delete that cannot be checked yet writes nothing and settles later', heldBack && !exists('Delete unchecked') && (await open()) !== 'Delete unchecked', `${await open()} | ${files().join()}`);
   await page.unroute('**/api/profiles'); await page.unroute('**/api/cv?*');
 
+  await make('Delete already gone');
+  await page.route('**/api/profiles', r => r.abort());  // so the page has not noticed yet
+  fs.rmSync(path.join(scratch, 'profiles', files().find(f => f.startsWith('Delete already gone'))));
+  await page.route('**/api/cv?*', async r => {
+    if (r.request().method() === 'DELETE') await page.unroute('**/api/profiles');
+    await r.continue();
+  });
+  await page.evaluate(() => deleteProfile()); await page.waitForTimeout(1500);
+  await typeName('Typed after it was gone'); await page.waitForTimeout(1500);
+  expect('a CV already gone when deleted is not written back', !exists('Delete already gone') && (await open()) !== 'Delete already gone', `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/cv?*');
+
   expect('no JS errors', errors.length === 0, errors.join(' | '));
   expect('local edit/import/export made no off-device requests', remoteRequests.length === 0, remoteRequests.join(' | '));
   await browser.close();
