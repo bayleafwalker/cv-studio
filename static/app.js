@@ -102,7 +102,7 @@ let previewTimer, saveTimer, dirty = false;
 // edits counts changes, so a slow reply can tell whether something was typed after its request left.
 let openedStamp = null, otherStamp = null, edits = 0, saving = null, reloading = false;
 // wanted is the CV most recently asked for; opening numbers the requests, so a slow older one is dropped.
-// unanswered is a save or rename whose reply never came: the server may or may not have done it.
+// unanswered is a save, rename or delete whose reply never came: the server may or may not have done it.
 let wanted = null, opening = 0, unanswered = null, gone = false;
 let patience = 15000;  // milliseconds before a request that gets no answer is given up
 // The open CV got a new name. A switch already under way still counts as wanting something else.
@@ -297,10 +297,17 @@ async function save() {
 // save or rename that did arrive is taken for someone else's change, or is made a second time.
 async function reconcile() {
   if (!unanswered) return;
-  const {body, before, stamp} = unanswered;
+  const {body, before, stamp, deleting} = unanswered;
   await reloadProfiles();
   const here = profiles.find(p => p.id === profile);
-  if (body === undefined) {  // a rename keeps the file's stamp
+  if (deleting) {
+    if (here) tell('The CV was not deleted. Try again.');
+    else {
+      forgetDeleted();
+      const asked = opening;
+      if (wanted === profile) setTimeout(() => openAfterDelete(asked));  // after this request is over
+    }
+  } else if (body === undefined) {  // a rename keeps the file's stamp
     const moved = !here && profiles.find(p => p.mtime === stamp);
     if (moved) { renamedTo(moved.id); render(); }
     else if (here) tell('The CV was not renamed. Try again.');
@@ -322,6 +329,7 @@ async function reconcile() {
 }
 async function writeCV() {
   await reconcile();
+  if (gone) return;
   const at = edits, body = JSON.stringify(cv), headers = {'Content-Type': 'application/json'};
   if (openedStamp) headers['If-Unmodified-Since'] = String(openedStamp);  // never overwrite a version this page has not seen
   const sent = {body, before: profiles.map(p => p.id)};
@@ -364,6 +372,7 @@ async function renameProfile() {
   if (!await settled()) return;
   await exclusive(async () => {
     await reconcile();
+    if (gone) return;
     let r, renamed;
     try {
       r = await ask('/api/rename', json({profile, name}));
@@ -379,12 +388,26 @@ async function deleteProfile() {
   if (!confirm(`Delete "${info.label}" (${info.file})? This cannot be undone.`)) return;
   const removed = profile, asked = opening;
   const deleted = await exclusive(async () => {
-    const r = await ask('/api/cv?profile=' + encodeURIComponent(removed), {method: 'DELETE'});
+    await reconcile();
+    if (gone) return false;
+    let r;
+    try {
+      r = await ask('/api/cv?profile=' + encodeURIComponent(removed), {method: 'DELETE'});
+      if (r.status >= 500) throw new Error('no usable reply');  // a gateway error says nothing about the delete
+    } catch {  // the list of CVs says what happened; until it answers, nothing is written
+      unanswered = {stamp: openedStamp, deleting: true};
+      await reconcile();
+      return false;
+    }
     if (!r.ok) { fail(await r.text()); return false; }
-    clearTimeout(saveTimer); gone = true; dirty = false; unanswered = null; setOther(null);  // a save still waiting would write the file again
+    forgetDeleted();
     return true;
   });
-  if (!deleted) return;
+  if (deleted) await openAfterDelete(asked);
+}
+// A save still waiting would write the deleted file again.
+function forgetDeleted() { clearTimeout(saveTimer); gone = true; dirty = false; unanswered = null; setOther(null); }
+async function openAfterDelete(asked) {
   await reloadProfiles().catch(() => {});
   if (opening !== asked) return;  // another CV was picked meanwhile; that one is what gets opened
   for (const next of [profiles.some(p => p.id === 'my-cv') ? 'my-cv' : 'sample', 'sample']) {
@@ -470,7 +493,7 @@ async function watchFolder() {
     const latest = await ask('/api/profiles').then(r => r.json());
     // The server answers again, so send what is waiting. This also settles whether the lost request arrived,
     // which has to be known before a changed or new file is put down to someone else.
-    if (unanswered && wanted === profile && !otherStamp && !saving) return dirty ? save() : exclusive(async () => { await reconcile(); ok('The server answers again.'); });
+    if (unanswered && wanted === profile && !otherStamp && !saving) return dirty ? save() : exclusive(async () => { await reconcile(); if (!gone) ok('The server answers again.'); });
     const fresh = latest.filter(p => !known.has(p.id) && p.id !== 'sample');
     const removed = profiles.filter(p => !latest.some(q => q.id === p.id));
     const broke = latest.filter(p => p.error && !(profiles.find(q => q.id === p.id) || {}).error);
