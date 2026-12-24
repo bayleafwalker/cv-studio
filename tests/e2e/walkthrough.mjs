@@ -270,6 +270,64 @@ try {
   expect('and Save now does not write it again', !files().some(f => f.startsWith('Slow one')));
   await page.unroute('**/api/cv?*');
 
+  // A delete answered by a gateway error may or may not have happened: the list of CVs says which.
+  const deleteAnswered = carriedOut => page.route('**/api/cv?*', async r => {
+    if (r.request().method() !== 'DELETE') return r.continue();
+    if (carriedOut) await r.fetch();
+    await r.fulfill(gateway);
+  });
+  const make = name => page.evaluate(([n, data]) => { patience = 15000; return createProfile(n, data); }, [name, sample]);
+  const typeName = name => page.evaluate(n => { cv.person.name = n; changed(); }, name);
+  const exists = name => files().some(f => f.startsWith(name));
+
+  await make('Delete applied');
+  await deleteAnswered(true);
+  await page.evaluate(() => deleteProfile()); await page.waitForTimeout(3500);
+  const movedOn = (await open()) !== 'Delete applied';
+  await typeName('Typed after the delete'); await page.waitForTimeout(3500);
+  expect('a delete that was carried out despite a gateway error stays deleted', movedOn && !exists('Delete applied'), `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/cv?*'); await page.waitForTimeout(800);
+
+  await make('Delete refused');
+  await deleteAnswered(false);
+  await page.evaluate(() => deleteProfile()); await page.waitForTimeout(1500);
+  await page.unroute('**/api/cv?*');
+  await typeName('Still editable'); await page.waitForTimeout(1500);
+  const kept = fs.readFileSync(path.join(scratch, 'profiles', files().find(f => f.startsWith('Delete refused'))), 'utf8');
+  expect('a delete that was not carried out leaves the CV open and saving', (await open()) === 'Delete refused' && kept.includes('Still editable'), await open());
+
+  await make('Delete unchecked');
+  let listDown = true;
+  await page.route('**/api/profiles', r => listDown ? r.fulfill(gateway) : r.continue());
+  await deleteAnswered(true);
+  await page.evaluate(() => deleteProfile()); await page.waitForTimeout(500);
+  await typeName('Typed while the list is unreachable'); await page.waitForTimeout(1500);
+  const heldBack = !exists('Delete unchecked');
+  listDown = false; await page.waitForTimeout(4000);
+  expect('a delete that cannot be checked yet writes nothing and settles later', heldBack && !exists('Delete unchecked') && (await open()) !== 'Delete unchecked', `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/profiles'); await page.unroute('**/api/cv?*');
+
+  await make('Delete already gone');
+  await page.route('**/api/profiles', r => r.abort());  // so the page has not noticed yet
+  fs.rmSync(path.join(scratch, 'profiles', files().find(f => f.startsWith('Delete already gone'))));
+  await page.route('**/api/cv?*', async r => {
+    if (r.request().method() === 'DELETE') await page.unroute('**/api/profiles');
+    await r.continue();
+  });
+  await page.evaluate(() => deleteProfile()); await page.waitForTimeout(1500);
+  await typeName('Typed after it was gone'); await page.waitForTimeout(1500);
+  expect('a CV already gone when deleted is not written back', !exists('Delete already gone') && (await open()) !== 'Delete already gone', `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/cv?*');
+
+  await make('Rename then delete');
+  const slowRename = slow(1000);
+  await page.route('**/api/rename', slowRename);
+  await page.evaluate(() => { window.prompt = () => 'Renamed before delete'; renameProfile(); setTimeout(deleteProfile, 200); }); await page.waitForTimeout(2500);
+  await typeName('Typed after the rename'); await page.waitForTimeout(1500);
+  const renamedFile = files().find(f => f.startsWith('Renamed before delete'));
+  expect('a delete overtaken by a rename deletes nothing and keeps saving', (await open()) === 'Renamed before delete' && !!renamedFile && fs.readFileSync(path.join(scratch, 'profiles', renamedFile), 'utf8').includes('Typed after the rename'), `${await open()} | ${files().join()}`);
+  await page.unroute('**/api/rename');
+
   expect('no JS errors', errors.length === 0, errors.join(' | '));
   expect('local edit/import/export made no off-device requests', remoteRequests.length === 0, remoteRequests.join(' | '));
   await browser.close();
