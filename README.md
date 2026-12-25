@@ -114,6 +114,7 @@ docker run -p 8080:8080 -v cv-data:/data ghcr.io/bayleafwalker/cv-studio:latest
   `pyproject.toml` builds `cv-studio-windows.zip` (`make dist`) and publishes
   the release the updater downloads.
 - `REQUIREMENTS.md` — product boundary and acceptance criteria.
+- `PLAN.md` — where the project stands and its next step.
 
 To make a second visual template, add a renderer to `TEMPLATES` in `server.py`.
 It receives the same normalised data, so content and UI stay unchanged.
